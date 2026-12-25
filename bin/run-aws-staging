@@ -22,9 +22,13 @@ Environment (required):
   STAGING_DATABASE_PASSWORD      Password for the groceries role on the staging database, unless
                                  the staging host already configured loopback credentials
 
+Environment (required for feature results reporting):
+  RESULTS_URL                    Base URL for the groceries_features_results application
+  RESULTS_USER                   Sign-in email for feature results
+  RESULTS_PASSWORD               Sign-in password for feature results
+
 Environment (optional):
   STAGING_DATABASE_NAME          Defaults to groceries_staging_<run_id> with hyphens as underscores
-  RESULTS_URL, RESULTS_USER, RESULTS_PASSWORD  Passed through to the generated config/env.yml
 
 Expects AWS CLI credentials that can call lightsail:GetInstance and get-instance-access-details
 for the disposable staging host.
@@ -51,6 +55,24 @@ jq -en --arg ip "$ip" '
 [[ -f "$known_hosts" ]] && ssh-keygen -F "$ip" -f "$known_hosts" >/dev/null ||
   fail "Set STAGING_KNOWN_HOSTS_FILE to the enrolled SSH pin for this run."
 [[ "$frontend_url" =~ ^https://[^/]+$ ]] || fail "Set STAGING_FRONTEND_URL to the staging frontend origin."
+
+require_results_settings() {
+  [[ -n "${RESULTS_URL:-}" && -n "${RESULTS_USER:-}" && -n "${RESULTS_PASSWORD:-}" ]] ||
+    fail "Set RESULTS_URL, RESULTS_USER and RESULTS_PASSWORD for feature results reporting."
+  python3 - "$RESULTS_URL" <<'PYTHON'
+import sys
+from urllib.parse import urlparse
+
+url = sys.argv[1]
+parsed = urlparse(url)
+if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    raise SystemExit("RESULTS_URL must be an absolute http or https URL.")
+blocked = ("url/to/results/app", "path/to/results")
+if any(fragment in url for fragment in blocked):
+    raise SystemExit("RESULTS_URL must not use the env.yml.example placeholder.")
+PYTHON
+}
+require_results_settings
 
 if [[ -z "$database_name" ]]; then
   database_name="groceries_staging_${run_id//-/_}"
@@ -117,6 +139,47 @@ jq -e --arg run_id "$run_id" --arg ip "$ip" '
     and .state.name == "running"
     and $deadline > now
 ' <<<"$instance_json" >/dev/null || fail "Refusing setup without a matching disposable staging host."
+
+clear_libpq_environment() {
+  local var
+  for var in PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE \
+    PGSSLMODE PGSSLCERT PGSSLKEY PGSSLROOTCERT PGSSLCRL PGSSLCRLDIR PGREQUIREPEER PGREQUIREAUTH \
+    PGCONNECT_TIMEOUT PGCLIENTENCODING PGTARGETSESSIONATTRS PGCHANNELBINDING PGOPTIONS PGAPPNAME \
+    PGPASSFILE PGKRBSRVNAME PGKRBSPNAME PGGSSLIB; do
+    unset -v "$var" 2>/dev/null || true
+  done
+}
+
+verify_loopback_database_connection() {
+  clear_libpq_environment
+  export DATABASE_URL="$database_url"
+  (cd "$repo_root" && bundle exec ruby <<'RUBY'
+require "socket"
+require "uri"
+
+%w[PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGPASSWORD PGSERVICE PGSERVICEFILE PGSSLMODE].each do |key|
+  ENV.delete(key)
+end
+
+url = ENV.fetch("DATABASE_URL")
+uri = URI.parse(url)
+host = uri.host&.downcase
+abort "The database URL must target the SSH tunnel on loopback." unless %w[127.0.0.1 localhost].include?(host)
+port = uri.port or abort "The database URL must include the tunnel port."
+
+TCPSocket.open(host, port) do |socket|
+  peer = socket.peeraddr[3]
+  abort "The database endpoint is not the local SSH tunnel." unless peer == "127.0.0.1"
+end
+
+require "sequel"
+
+Sequel.connect(url) do |db|
+  db.fetch("SELECT 1").single_value
+end
+RUBY
+  )
+}
 
 validate_local_database_url() {
   python3 - "$1" <<'PYTHON'
@@ -235,9 +298,12 @@ PYTHON
 validate_local_database_url "$database_url" ||
   fail "The staging database URL failed local endpoint checks."
 
-results_url=${RESULTS_URL:-url/to/results/app}
-results_user=${RESULTS_USER:-user@example.com}
-results_password=${RESULTS_PASSWORD:-password}
+verify_loopback_database_connection ||
+  fail "Could not verify a loopback PostgreSQL connection through the SSH tunnel."
+
+results_url=$RESULTS_URL
+results_user=$RESULTS_USER
+results_password=$RESULTS_PASSWORD
 
 env_template=$(mktemp "$work_dir/env.XXXXXX.yml")
 python3 - "$env_template" "$results_url" "$results_user" "$results_password" "$database_url" "$frontend_url" <<'PYTHON'
@@ -260,6 +326,7 @@ development:
 pathlib.Path(path).write_text(contents)
 PYTHON
 
+clear_libpq_environment
 export ENV=staging
 export HEADLESS=true
 export DATABASE_URL="$database_url"
