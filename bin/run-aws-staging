@@ -19,7 +19,8 @@ Environment (required):
   STAGING_IPV4                   Public IPv4 of the staging host
   STAGING_KNOWN_HOSTS_FILE       Private SSH known-hosts file with the enrolled pin
   STAGING_FRONTEND_URL           Browser base URL (for example https://staging.groceries-app.com)
-  STAGING_DATABASE_PASSWORD      Password for the groceries role on the staging database
+  STAGING_DATABASE_PASSWORD      Password for the groceries role on the staging database, unless
+                                 the staging host already configured loopback credentials
 
 Environment (optional):
   STAGING_DATABASE_NAME          Defaults to groceries_staging_<run_id> with hyphens as underscores
@@ -39,6 +40,8 @@ known_hosts=${STAGING_KNOWN_HOSTS_FILE:-}
 frontend_url=${STAGING_FRONTEND_URL:-}
 database_password=${STAGING_DATABASE_PASSWORD:-}
 database_name=${STAGING_DATABASE_NAME:-}
+configured_database_password=false
+[[ -n "$database_password" ]] && configured_database_password=true
 
 [[ "$run_id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || usage
 jq -en --arg ip "$ip" '
@@ -48,7 +51,6 @@ jq -en --arg ip "$ip" '
 [[ -f "$known_hosts" ]] && ssh-keygen -F "$ip" -f "$known_hosts" >/dev/null ||
   fail "Set STAGING_KNOWN_HOSTS_FILE to the enrolled SSH pin for this run."
 [[ "$frontend_url" =~ ^https://[^/]+$ ]] || fail "Set STAGING_FRONTEND_URL to the staging frontend origin."
-[[ -n "$database_password" ]] || fail "Set STAGING_DATABASE_PASSWORD to the private staging database password."
 
 if [[ -z "$database_name" ]]; then
   database_name="groceries_staging_${run_id//-/_}"
@@ -172,6 +174,21 @@ jq -er '.accessDetails.privateKey | select(type == "string" and length > 0)' "$w
 jq -er '.accessDetails.certKey | select(type == "string" and length > 0)' "$work_dir/access.json" >"$work_dir/key-cert.pub"
 rm -- "$work_dir/access.json"
 
+ssh_base=(ssh -T -F /dev/null -i "$work_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -o HostKeyAlgorithms=ssh-ed25519
+  -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=8 -o ServerAliveInterval=10
+  -o ServerAliveCountMax=2)
+
+if [[ "$configured_database_password" != true ]]; then
+  database_password=$(openssl rand -hex 24)
+fi
+[[ "$database_password" =~ ^[A-Za-z0-9]+$ ]] || fail "The staging database password must be alphanumeric."
+
+"${ssh_base[@]}" "$ssh_user@$ip" "sudo -n runuser -u postgres -- env -i /usr/lib/postgresql/17/bin/psql \
+  --no-psqlrc --host /var/run/postgresql --port 5432 --username postgres --dbname postgres \
+  --set ON_ERROR_STOP=1 --command \"ALTER ROLE groceries PASSWORD '${database_password}';\"" >/dev/null ||
+  fail "Could not configure loopback credentials on the staging database."
+
 local_port=$(python3 - <<'PYTHON'
 import socket
 
@@ -181,10 +198,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
 PYTHON
 )
 
-ssh -N -F /dev/null -i "$work_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes \
-  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -o HostKeyAlgorithms=ssh-ed25519 \
-  -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=8 -o ServerAliveInterval=10 \
-  -o ServerAliveCountMax=2 -o ExitOnForwardFailure=yes \
+"${ssh_base[@]}" -N -o ExitOnForwardFailure=yes \
   -L "127.0.0.1:${local_port}:127.0.0.1:5432" "$ssh_user@$ip" &
 tunnel_pid=$!
 if ! python3 - "$local_port" <<'PYTHON'
