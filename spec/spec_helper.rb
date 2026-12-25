@@ -35,14 +35,8 @@ RSpec.configure do |config|
   config.before(:suite) do
     DB = Sequel.connect(ENV.fetch("DATABASE_URL", nil))
     TEST_RUN = Time.now.to_i
-    unless ENV["PARALLELS"]
-      RESULTS_HELPER =
-        if Helpers::ResultsHelper.reporting_configured?
-          helper = Helpers::ResultsHelper.new
-          helper.sign_in
-          helper
-        end
-    end
+    RESULTS_HELPER = (Helpers::ResultsHelper.new if Helpers::ResultsHelper.reporting_configured?)
+    RESULTS_HELPER&.sign_in unless ENV["PARALLELS"]
   end
   config.default_retry_count = 1
   config.after(type: :feature) do

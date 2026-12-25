@@ -2,6 +2,7 @@
 
 require "rest-client"
 require "json"
+require "fileutils"
 
 TOKEN_FILE_PATH = File.join(File.dirname(__FILE__), "../../../token.txt")
 
@@ -34,15 +35,24 @@ module Helpers
       @spec = spec
       @test_run = test_run
       # necessary for when running with multiple parallels
-      @auth_token ||= File.read(TOKEN_FILE_PATH)
+      @auth_token ||= File.read(TOKEN_FILE_PATH) if File.file?(TOKEN_FILE_PATH)
       # if we don't have a token, there is no point in going on
       return unless @auth_token
 
-      set_feature_id
-      post_results
+      @feature_id = fetch_feature_id
+      post_results if @feature_id
+    rescue RestClient::Unauthorized
+      unless ENV["PARALLELS"]
+        sign_out
+        sign_in
+      end
+    rescue Errno::ECONNREFUSED
+      # if can't connect to feature results, posting results doesn't matter
     end
 
     def sign_out
+      return unless self.class.reporting_configured?
+
       if File.exist?(TOKEN_FILE_PATH)
         RestClient.delete("#{ENV.fetch('RESULTS_URL', nil)}/sign-out.json",
                           "Authorization" => "Token token=#{File.read(TOKEN_FILE_PATH)}")
@@ -50,22 +60,17 @@ module Helpers
     rescue Errno::ECONNREFUSED, RestClient::Unauthorized
       # don't care if can't connect or if we're unauthed
     ensure
-      FileUtils.rm_f(TOKEN_FILE_PATH)
+      FileUtils.rm_f(TOKEN_FILE_PATH) if self.class.reporting_configured?
     end
 
     private
 
-    def set_feature_id
+    def fetch_feature_id
       response = RestClient::Request.execute(method: :post,
                                              url: "#{ENV.fetch('RESULTS_URL', nil)}/features.json",
                                              payload: { feature: feature_payload },
                                              headers: { "Authorization" => "Token token=#{@auth_token}" })
-      @feature_id = JSON.parse(response.body)["feature_id"]
-    rescue RestClient::Unauthorized
-      sign_out
-      sign_in
-    rescue Errno::ECONNREFUSED
-      # if can't connect to feature results, set feature id doesn't matter
+      JSON.parse(response.body)["feature_id"]
     end
 
     def feature_payload
@@ -77,11 +82,6 @@ module Helpers
                                   url: "#{ENV.fetch('RESULTS_URL', nil)}/results.json",
                                   payload: { result: result_payload },
                                   headers: { "Authorization" => "Token token=#{@auth_token}" })
-    rescue RestClient::Unauthorized
-      sign_out
-      sign_in
-    rescue Errno::ECONNREFUSED
-      # if can't connect to feature results, posting results doesn't matter
     end
 
     def result_payload
