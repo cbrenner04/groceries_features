@@ -59,7 +59,7 @@ jq -en --arg ip "$ip" '
 require_results_settings() {
   [[ -n "${RESULTS_URL:-}" && -n "${RESULTS_USER:-}" && -n "${RESULTS_PASSWORD:-}" ]] ||
     fail "Set RESULTS_URL, RESULTS_USER and RESULTS_PASSWORD for feature results reporting."
-  python3 - "$RESULTS_URL" <<'PYTHON'
+  python3 - "$RESULTS_URL" <<'PYTHON' || fail "RESULTS_URL must be a valid feature-results base URL."
 import sys
 from urllib.parse import urlparse
 
@@ -306,25 +306,36 @@ results_user=$RESULTS_USER
 results_password=$RESULTS_PASSWORD
 
 env_template=$(mktemp "$work_dir/env.XXXXXX.yml")
-python3 - "$env_template" "$results_url" "$results_user" "$results_password" "$database_url" "$frontend_url" <<'PYTHON'
-import pathlib
+env_payload=$(mktemp "$work_dir/env.XXXXXX.json")
+python3 - "$env_payload" "$results_url" "$results_user" "$results_password" "$database_url" "$frontend_url" <<'PYTHON'
+import json
 import sys
 
-path, results_url, results_user, results_password, database_url, frontend_url = sys.argv[1:]
-contents = f"""RESULTS_URL: {results_url}
-RESULTS_USER: {results_user}
-RESULTS_PASSWORD: {results_password}
-
-staging:
-  DATABASE_URL: {database_url}
-  HOST: {frontend_url}
-
-development:
-  DATABASE_URL: path/to/database/in/development
-  HOST: path/to/app/in/development
-"""
-pathlib.Path(path).write_text(contents)
+path = sys.argv[1]
+payload = {
+    "RESULTS_URL": sys.argv[2],
+    "RESULTS_USER": sys.argv[3],
+    "RESULTS_PASSWORD": sys.argv[4],
+    "staging": {
+        "DATABASE_URL": sys.argv[5],
+        "HOST": sys.argv[6],
+    },
+    "development": {
+        "DATABASE_URL": "path/to/database/in/development",
+        "HOST": "path/to/app/in/development",
+    },
+}
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(payload, handle, ensure_ascii=False)
 PYTHON
+(cd "$repo_root" && bundle exec ruby - "$env_template" "$env_payload" <<'RUBY'
+require "json"
+require "yaml"
+
+config = JSON.parse(File.read(ARGV[1]))
+File.write(ARGV[0], YAML.dump(config))
+RUBY
+)
 
 clear_libpq_environment
 export ENV=staging
