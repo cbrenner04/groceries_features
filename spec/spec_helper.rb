@@ -36,8 +36,12 @@ RSpec.configure do |config|
     DB = Sequel.connect(ENV.fetch("DATABASE_URL", nil))
     TEST_RUN = Time.now.to_i
     unless ENV["PARALLELS"]
-      RESULTS_HELPER = Helpers::ResultsHelper.new
-      RESULTS_HELPER.sign_in
+      RESULTS_HELPER =
+        if Helpers::ResultsHelper.reporting_configured?
+          helper = Helpers::ResultsHelper.new
+          helper.sign_in
+          helper
+        end
     end
   end
   config.default_retry_count = 1
@@ -54,15 +58,12 @@ RSpec.configure do |config|
     end
   end
   config.append_after do |spec|
-    # rubocop:disable Lint/OrAssignmentToConstant
-    RESULTS_HELPER ||= Helpers::ResultsHelper.new
-    RESULTS_HELPER.create_results(spec, TEST_RUN)
-    # rubocop:enable Lint/OrAssignmentToConstant
+    RESULTS_HELPER&.create_results(spec, TEST_RUN)
   end
   config.after(:suite) do
     unless ENV["PARALLELS"]
       Helpers::DataCleanUpHelper.new(DB).remove_test_data
-      RESULTS_HELPER.sign_out
+      RESULTS_HELPER&.sign_out
     end
   end
 end

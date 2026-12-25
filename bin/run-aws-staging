@@ -22,10 +22,11 @@ Environment (required):
   STAGING_DATABASE_PASSWORD      Password for the groceries role on the staging database, unless
                                  the staging host already configured loopback credentials
 
-Environment (required for feature results reporting):
+Environment (optional results reporting):
   RESULTS_URL                    Base URL for the groceries_features_results application
   RESULTS_USER                   Sign-in email for feature results
   RESULTS_PASSWORD               Sign-in password for feature results
+  When all three are omitted, examples run without posting to the results app.
 
 Environment (optional):
   STAGING_DATABASE_NAME          Defaults to groceries_staging_<run_id> with hyphens as underscores
@@ -57,9 +58,13 @@ jq -en --arg ip "$ip" '
 [[ "$frontend_url" =~ ^https://[^/]+$ ]] || fail "Set STAGING_FRONTEND_URL to the staging frontend origin."
 
 require_results_settings() {
-  [[ -n "${RESULTS_URL:-}" && -n "${RESULTS_USER:-}" && -n "${RESULTS_PASSWORD:-}" ]] ||
-    fail "Set RESULTS_URL, RESULTS_USER and RESULTS_PASSWORD for feature results reporting."
-  python3 - "$RESULTS_URL" <<'PYTHON' || fail "RESULTS_URL must be a valid feature-results base URL."
+  local url=${RESULTS_URL:-} user=${RESULTS_USER:-} password=${RESULTS_PASSWORD:-}
+  if [[ -z "$url" && -z "$user" && -z "$password" ]]; then
+    return 1
+  fi
+  [[ -n "$url" && -n "$user" && -n "$password" ]] ||
+    fail "Set RESULTS_URL, RESULTS_USER and RESULTS_PASSWORD together or omit all three."
+  python3 - "$url" <<'PYTHON' || fail "RESULTS_URL must be a valid feature-results base URL."
 import sys
 from urllib.parse import urlparse
 
@@ -72,7 +77,10 @@ if any(fragment in url for fragment in blocked):
     raise SystemExit("RESULTS_URL must not use the env.yml.example placeholder.")
 PYTHON
 }
-require_results_settings
+results_reporting=false
+if require_results_settings; then
+  results_reporting=true
+fi
 
 if [[ -z "$database_name" ]]; then
   database_name="groceries_staging_${run_id//-/_}"
@@ -301,13 +309,10 @@ validate_local_database_url "$database_url" ||
 verify_loopback_database_connection ||
   fail "Could not verify a loopback PostgreSQL connection through the SSH tunnel."
 
-results_url=$RESULTS_URL
-results_user=$RESULTS_USER
-results_password=$RESULTS_PASSWORD
-
 env_template=$(mktemp "$work_dir/env.XXXXXX.yml")
 env_payload=$(mktemp "$work_dir/env.XXXXXX.json")
-python3 - "$env_payload" "$results_url" "$results_user" "$results_password" "$database_url" "$frontend_url" <<'PYTHON'
+if [[ "$results_reporting" == true ]]; then
+  python3 - "$env_payload" "$RESULTS_URL" "$RESULTS_USER" "$RESULTS_PASSWORD" "$database_url" "$frontend_url" <<'PYTHON'
 import json
 import sys
 
@@ -328,6 +333,26 @@ payload = {
 with open(path, "w", encoding="utf-8") as handle:
     json.dump(payload, handle, ensure_ascii=False)
 PYTHON
+else
+  python3 - "$env_payload" "$database_url" "$frontend_url" <<'PYTHON'
+import json
+import sys
+
+path = sys.argv[1]
+payload = {
+    "staging": {
+        "DATABASE_URL": sys.argv[2],
+        "HOST": sys.argv[3],
+    },
+    "development": {
+        "DATABASE_URL": "path/to/database/in/development",
+        "HOST": "path/to/app/in/development",
+    },
+}
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(payload, handle, ensure_ascii=False)
+PYTHON
+fi
 (cd "$repo_root" && bundle exec ruby - "$env_template" "$env_payload" <<'RUBY'
 require "json"
 require "yaml"

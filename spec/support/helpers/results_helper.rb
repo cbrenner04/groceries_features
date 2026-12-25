@@ -8,17 +8,28 @@ TOKEN_FILE_PATH = File.join(File.dirname(__FILE__), "../../../token.txt")
 module Helpers
   # helpers for post results
   class ResultsHelper
+    def self.reporting_configured?
+      url = ENV.fetch("RESULTS_URL", "").to_s
+      return false if url.empty? || url.include?("url/to/results")
+
+      ENV.fetch("RESULTS_USER", "").to_s != "" && ENV.fetch("RESULTS_PASSWORD", "").to_s != ""
+    end
+
     def sign_in
+      return unless self.class.reporting_configured?
+
       response = RestClient.post("#{ENV.fetch('RESULTS_URL', nil)}/sign-in.json",
                                  user_login: { email: ENV.fetch("RESULTS_USER", nil),
                                                password: ENV.fetch("RESULTS_PASSWORD", nil) })
       @auth_token = JSON.parse(response.body)["auth_token"]
       File.write(TOKEN_FILE_PATH, @auth_token)
-    rescue Errno::ECONNREFUSED
+    rescue Errno::ECONNREFUSED, RestClient::Forbidden
       # if can't connect to feature results, auth token doesn't matter
     end
 
     def create_results(spec, test_run)
+      return unless self.class.reporting_configured?
+
       @environment = ENV["ENV"] || "development"
       @spec = spec
       @test_run = test_run
