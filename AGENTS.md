@@ -2,40 +2,45 @@
 
 ---
 
-# 🚨 Repository Operating Rules (MANDATORY)
+# 🚨 Repository Operating Rules
 
-These rules extend the root AGENTS.md and must be followed.
+These rules extend the root `AGENTS.md`. See root **read vs write scope** and **task types**.
 
 ## Priority Order
-1. Active Spec (if present)
-2. Root AGENTS.md
-3. This file
+1. User's latest request
+2. Active spec — constrains **writes** and steps for spec execution
+3. Root `AGENTS.md`
+4. This file
 
-## Core Rules
-- You MUST follow the active spec exactly
-- Do NOT expand or reinterpret scope
+## Core Rules (writes)
+- Follow the active spec exactly for spec execution
+- Do NOT expand or reinterpret write scope beyond the spec or user request
 - Do NOT modify client or service code
 - Do NOT change API behavior
-- Do NOT read additional files unless required by the spec
+
+## Reads
+- Read files in this repository, `/specs/`, and client/service code when needed to write or review tests—without asking first
+- PR/spec reviews may read feature files, page objects, and selectors implied by the change
 
 ---
 
-## Execution Modes
+## Execution Modes (spec implementation)
 
 ### PLAN MODE
 - Identify:
   - Feature files to modify
   - Page objects involved
   - Test data requirements
-- Do NOT modify files
+- Do NOT modify product code
 - Call out:
   - Required test data
   - External dependencies (client/service behavior)
 
-### PATCH MODE
+### PATCH MODE (execute spec)
 - Modify ONLY files listed in the spec
 - Execute steps exactly as written
 - Do NOT add, remove, or reorder steps
+- Read any files required to implement, run, or lint the listed tests
 - If a step is unclear: STOP and ask
 
 ---
