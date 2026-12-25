@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+set +x
+set -euo pipefail
+
+fail() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: bin/run-aws-staging
+
+Run list-creation and sharing feature examples against a disposable AWS staging database
+through an SSH tunnel. Requires strict SSH host verification and a confirmed staging run.
+
+Environment (required):
+  STAGING_RUN_ID                 Disposable staging run identifier
+  STAGING_IPV4                   Public IPv4 of the staging host
+  STAGING_KNOWN_HOSTS_FILE       Private SSH known-hosts file with the enrolled pin
+  STAGING_FRONTEND_URL           Browser base URL (for example https://staging.groceries-app.com)
+  STAGING_DATABASE_PASSWORD      Password for the groceries role on the staging database
+
+Environment (optional):
+  STAGING_DATABASE_NAME          Defaults to groceries_staging_<run_id> with hyphens as underscores
+  RESULTS_URL, RESULTS_USER, RESULTS_PASSWORD  Passed through to the generated config/env.yml
+
+Expects AWS CLI credentials that can call lightsail:GetInstance and get-instance-access-details
+for the disposable staging host.
+USAGE
+  exit 2
+}
+
+[[ "${1:-}" != "-h" && "${1:-}" != "--help" ]] || usage
+
+run_id=${STAGING_RUN_ID:-}
+ip=${STAGING_IPV4:-}
+known_hosts=${STAGING_KNOWN_HOSTS_FILE:-}
+frontend_url=${STAGING_FRONTEND_URL:-}
+database_password=${STAGING_DATABASE_PASSWORD:-}
+database_name=${STAGING_DATABASE_NAME:-}
+
+[[ "$run_id" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || usage
+jq -en --arg ip "$ip" '
+  $ip | test("\\A([0-9]{1,3}\\.){3}[0-9]{1,3}\\z")
+  and (split(".") | all(.[]; tonumber <= 255 and (tonumber | tostring) == .))
+' >/dev/null || fail "Set STAGING_IPV4 to the staging host public address."
+[[ -f "$known_hosts" ]] && ssh-keygen -F "$ip" -f "$known_hosts" >/dev/null ||
+  fail "Set STAGING_KNOWN_HOSTS_FILE to the enrolled SSH pin for this run."
+[[ "$frontend_url" =~ ^https://[^/]+$ ]] || fail "Set STAGING_FRONTEND_URL to the staging frontend origin."
+[[ -n "$database_password" ]] || fail "Set STAGING_DATABASE_PASSWORD to the private staging database password."
+
+if [[ -z "$database_name" ]]; then
+  database_name="groceries_staging_${run_id//-/_}"
+fi
+[[ "$database_name" =~ ^groceries_staging_[a-z0-9][a-z0-9_]{0,39}$ ]] ||
+  fail "The staging database name must match this disposable run."
+[[ "$database_name" != groceries ]] || fail "Refusing a production database name."
+
+reject_public_database_endpoint() {
+  python3 - "$1" <<'PYTHON'
+import sys
+from urllib.parse import parse_qs, unquote, urlparse
+
+url = sys.argv[1]
+parsed = urlparse(url)
+if parsed.scheme not in {"postgres", "postgresql"}:
+    raise SystemExit("The database URL must use the PostgreSQL scheme.")
+host = (parsed.hostname or "").lower()
+if host in {"127.0.0.1", "localhost"}:
+    sys.exit(0)
+for blocked in (".amazonaws.com", ".herokuapp.com", ".herokupostgres.com", ".compute.amazonaws.com"):
+    if blocked in host:
+        raise SystemExit("Refusing a public database endpoint.")
+if host and host not in {"127.0.0.1", "localhost"}:
+    raise SystemExit("Refusing a public database endpoint.")
+params = parse_qs(parsed.query)
+for peer_host in params.get("host", []):
+    peer_host = unquote(peer_host)
+    if peer_host.startswith("/"):
+        continue
+    raise SystemExit("Refusing a public database endpoint.")
+PYTHON
+}
+
+if [[ -n "${STAGING_DATABASE_URL:-}" ]]; then
+  reject_public_database_endpoint "$STAGING_DATABASE_URL" ||
+    fail "Refusing a public database endpoint."
+fi
+
+aws_json() {
+  aws "$@" --region us-east-1 --output json --no-cli-pager --cli-connect-timeout 5 --cli-read-timeout 10
+}
+
+if ! instance_json=$(aws_json lightsail get-instance --instance-name "groceries-staging-$run_id" 2>&1); then
+  if [[ "$instance_json" == *"(NotFoundException)"* ]]; then
+    fail "Missing run identity for staging run $run_id."
+  fi
+  printf '%s\n' "$instance_json" >&2
+  exit 1
+fi
+
+jq -e --arg run_id "$run_id" --arg ip "$ip" '
+  .instance
+  | (.tags // [] | group_by(.key)
+    | map(select(length == 1) | .[0] | {key, value}) | from_entries) as $tags
+  | ($tags["groceries-expires-at"] // "") as $expiry
+  | ($expiry | fromdateiso8601) as $deadline
+  | .name == ("groceries-staging-" + $run_id)
+    and .publicIpAddress == $ip and .isStaticIp == false
+    and all(.hardware.disks[]?; .isSystemDisk == true)
+    and $tags["groceries-environment"] == "disposable-staging"
+    and $tags["groceries-run-id"] == $run_id
+    and ($deadline | todateiso8601) == $expiry
+    and .state.name == "running"
+    and $deadline > now
+' <<<"$instance_json" >/dev/null || fail "Refusing setup without a matching disposable staging host."
+
+validate_local_database_url() {
+  python3 - "$1" <<'PYTHON'
+import sys
+from urllib.parse import parse_qs, unquote, urlparse
+
+url = sys.argv[1]
+parsed = urlparse(url)
+if parsed.scheme not in {"postgres", "postgresql"}:
+    raise SystemExit("The database URL must use the PostgreSQL scheme.")
+host = (parsed.hostname or "").lower()
+if host not in {"127.0.0.1", "localhost"}:
+    raise SystemExit("The database URL must target the local SSH tunnel.")
+if parsed.port is None:
+    raise SystemExit("The database URL must include the local tunnel port.")
+for blocked in (".amazonaws.com", ".herokuapp.com", ".herokupostgres.com", ".compute.amazonaws.com"):
+    if blocked in host:
+        raise SystemExit("The database URL must not target a public database endpoint.")
+params = parse_qs(parsed.query)
+for peer_host in params.get("host", []):
+    peer_host = unquote(peer_host)
+    if not peer_host.startswith("/"):
+        raise SystemExit("The database URL must not include a remote host parameter.")
+PYTHON
+}
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+umask 077
+work_dir=$(mktemp -d)
+tunnel_pid=
+status=0
+wrote_env=false
+
+cleanup() {
+  if [[ -n "$tunnel_pid" ]] && kill -0 "$tunnel_pid" 2>/dev/null; then
+    kill "$tunnel_pid" 2>/dev/null || true
+    wait "$tunnel_pid" 2>/dev/null || true
+  fi
+  if [[ "$wrote_env" == true ]]; then
+    rm -f -- "$repo_root/config/env.yml"
+  fi
+  rm -rf -- "$work_dir"
+}
+trap cleanup EXIT
+trap 'status=130; exit 130' INT
+trap 'status=143; exit 143' TERM
+
+aws_json lightsail get-instance-access-details --instance-name "groceries-staging-$run_id" \
+  --protocol ssh >"$work_dir/access.json"
+ssh_user=$(jq -er --arg ip "$ip" --arg name "groceries-staging-$run_id" '
+  .accessDetails | select(.ipAddress == $ip and .instanceName == $name and .protocol == "ssh")
+  | .username | select(test("\\A[a-z_][a-z0-9_-]*\\z"))
+' "$work_dir/access.json")
+jq -er '.accessDetails.privateKey | select(type == "string" and length > 0)' "$work_dir/access.json" >"$work_dir/key"
+jq -er '.accessDetails.certKey | select(type == "string" and length > 0)' "$work_dir/access.json" >"$work_dir/key-cert.pub"
+rm -- "$work_dir/access.json"
+
+local_port=$(python3 - <<'PYTHON'
+import socket
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PYTHON
+)
+
+ssh -N -F /dev/null -i "$work_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -o HostKeyAlgorithms=ssh-ed25519 \
+  -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=8 -o ServerAliveInterval=10 \
+  -o ServerAliveCountMax=2 -o ExitOnForwardFailure=yes \
+  -L "127.0.0.1:${local_port}:127.0.0.1:5432" "$ssh_user@$ip" &
+tunnel_pid=$!
+if ! python3 - "$local_port" <<'PYTHON'
+import socket
+import sys
+import time
+
+port = int(sys.argv[1])
+for _ in range(40):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.25)
+        if sock.connect_ex(("127.0.0.1", port)) == 0:
+            sys.exit(0)
+    time.sleep(0.25)
+raise SystemExit("Could not reach the PostgreSQL SSH tunnel.")
+PYTHON
+then
+  kill "$tunnel_pid" 2>/dev/null || true
+  wait "$tunnel_pid" 2>/dev/null || true
+  tunnel_pid=
+  fail "Could not start the PostgreSQL SSH tunnel."
+fi
+
+database_url=$(python3 - "$database_name" "$database_password" "$local_port" <<'PYTHON'
+import sys
+from urllib.parse import quote
+
+name, password, port = sys.argv[1:4]
+user = quote("groceries", safe="")
+password = quote(password, safe="")
+print(f"postgresql://{user}:{password}@127.0.0.1:{port}/{name}")
+PYTHON
+)
+validate_local_database_url "$database_url" ||
+  fail "The staging database URL failed local endpoint checks."
+
+results_url=${RESULTS_URL:-url/to/results/app}
+results_user=${RESULTS_USER:-user@example.com}
+results_password=${RESULTS_PASSWORD:-password}
+
+env_template=$(mktemp "$work_dir/env.XXXXXX.yml")
+python3 - "$env_template" "$results_url" "$results_user" "$results_password" "$database_url" "$frontend_url" <<'PYTHON'
+import pathlib
+import sys
+
+path, results_url, results_user, results_password, database_url, frontend_url = sys.argv[1:]
+contents = f"""RESULTS_URL: {results_url}
+RESULTS_USER: {results_user}
+RESULTS_PASSWORD: {results_password}
+
+staging:
+  DATABASE_URL: {database_url}
+  HOST: {frontend_url}
+
+development:
+  DATABASE_URL: path/to/database/in/development
+  HOST: path/to/app/in/development
+"""
+pathlib.Path(path).write_text(contents)
+PYTHON
+
+export ENV=staging
+export HEADLESS=true
+export DATABASE_URL="$database_url"
+
+cd "$repo_root"
+if [[ -f config/env.yml ]]; then
+  fail "Refusing to overwrite the existing config/env.yml. Move it aside before running AWS staging tests."
+fi
+cp -- "$env_template" config/env.yml
+wrote_env=true
+
+set +e
+bundle exec rspec spec/features/lists/lists_spec.rb \
+  --example "is created" \
+  --example "is shared with a new user" \
+  --example "is shared with a previously shared with user"
+status=$?
+set -e
+
+exit "$status"
