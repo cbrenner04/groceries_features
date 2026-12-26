@@ -15,7 +15,14 @@ require_relative "support/pages/test_selectors"
 
 Dir["#{File.expand_path(__dir__)}/support/**/*.rb"].each { |f| require f }
 
-Envyable.load("config/env.yml", ENV["ENV"] || "development")
+environment = ENV["ENV"] || "development"
+Envyable.load("config/env.yml", environment)
+
+staging = AwsStaging.session(shared_only: ENV.key?("PARALLELS")) if environment == "staging"
+if staging
+  ENV["HOST"] = AwsStaging::FRONTEND
+  ENV["DATABASE_URL"] = staging.url
+end
 
 class DriverJSError < StandardError; end
 
@@ -33,7 +40,7 @@ RSpec.configure do |config|
   config.include Helpers::WaitHelper
   # rubocop:disable-next Lint/ConstantDefinitionInBlock
   config.before(:suite) do
-    DB = Sequel.connect(ENV.fetch("DATABASE_URL", nil))
+    DB = staging ? staging.connect : Sequel.connect(ENV.fetch("DATABASE_URL", nil))
     TEST_RUN = Time.now.to_i
     RESULTS_HELPER = (Helpers::ResultsHelper.new if Helpers::ResultsHelper.reporting_configured?)
     RESULTS_HELPER&.sign_in unless ENV["PARALLELS"]
@@ -42,7 +49,7 @@ RSpec.configure do |config|
   config.after(type: :feature) do
     # TODO: CSP is throwing on something but doesn't effect the tests
     # This only matters in staging
-    unless ENV["ENV"] == "staging"
+    unless staging
       errors = page.driver.browser.logs.get(:browser).select do |e|
         e.level == "SEVERE" && !e.message.empty? && !e.message.include?("Unauthorized") &&
           !e.message.include?("Not Found") && !e.message.include?("Forbidden")
@@ -56,8 +63,8 @@ RSpec.configure do |config|
   end
   config.after(:suite) do
     unless ENV["PARALLELS"]
-      Helpers::DataCleanUpHelper.new(DB).remove_test_data
-      RESULTS_HELPER&.sign_out
+      Helpers::DataCleanUpHelper.new(DB).remove_test_data if defined?(DB)
+      RESULTS_HELPER&.sign_out if defined?(RESULTS_HELPER)
     end
   end
 end
