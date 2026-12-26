@@ -14,6 +14,9 @@ finish() {
   ruby spec/scripts/sign_out_of_results.rb || sign_out_status=$?
   ruby spec/scripts/clean_database.rb || cleanup_status=$?
   if (( status == 0 )); then
+    status=$sign_in_status
+  fi
+  if (( status == 0 )); then
     status=$sign_out_status
   fi
   if (( status == 0 )); then
@@ -21,11 +24,12 @@ finish() {
   fi
   exit "$status"
 }
+sign_in_status=0
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-ruby spec/scripts/sign_in_to_results.rb || exit $?
+ruby spec/scripts/sign_in_to_results.rb || sign_in_status=$?
 
 # TODO: fix SITEPRISM_DSL_VALIDATION_DISABLED (just remove the env var and fix errors)
 SITEPRISM_DSL_VALIDATION_DISABLED=true PARALLELS="$PARALLELS" bundle exec parallel_rspec spec/ -n "$PARALLELS" \
