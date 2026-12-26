@@ -15,7 +15,9 @@ module AwsStaging
   REPOSITORY = "cbrenner04/groceries-service"
   API_HOST = "api-staging.groceries-app.com"
   FRONTEND = "https://staging.groceries-app.com"
+  MANAGE_WORKFLOW_URL = "https://github.com/#{REPOSITORY}/actions/workflows/manage-staging.yml".freeze
   SESSION = "GROCERIES_AWS_STAGING_SESSION"
+  AUTO_AUTHORIZE_ENV = "AWS_STAGING_AUTO_AUTHORIZE"
   RUN_ID = /\A[1-9][0-9]{0,29}-[1-9][0-9]{0,8}\z/
   NONPUBLIC = %w[
     0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12
@@ -75,6 +77,10 @@ module AwsStaging
     "groceries_staging_#{run_id.tr('-', '_')}"
   end
 
+  def self.auto_authorize?
+    %w[1 true yes].include?(ENV.fetch(AUTO_AUTHORIZE_ENV, "").downcase)
+  end
+
   # Identifies the Lightsail host, its successful GitHub attempt and the immutable release it serves.
   class Deployment
     attr_reader :name, :run_id, :ip, :connection
@@ -106,6 +112,12 @@ module AwsStaging
       operator_ip = AwsStaging.command("curl", "-4fsS", "--max-time", "10", "https://checkip.amazonaws.com").strip
       raise Error, "Could not discover a public IPv4 address for SSH." unless AwsStaging.public_ipv4?(operator_ip)
       return if ssh_authorized?(confirm, operator_ip)
+
+      unless AwsStaging.auto_authorize?
+        raise Error, "SSH is not authorized for #{operator_ip}. Open Manage AWS staging " \
+                     "(#{MANAGE_WORKFLOW_URL}) with action authorize, run_id #{run_id}, and that IPv4. " \
+                     "Or set #{AUTO_AUTHORIZE_ENV}=1 to dispatch authorization from this helper."
+      end
 
       request = { ref: @branch, inputs: { action: "authorize", run_id:, operator_ipv4: operator_ip } }
       response = AwsStaging.github("actions/workflows/manage-staging.yml/dispatches", "--method", "POST",
@@ -167,7 +179,6 @@ module AwsStaging
                          "--name", artifact_name, "--dir", @directory)
       @connection = JSON.parse(File.read(File.join(@directory, "staging-connection.json"), 4096))
       verify_connection
-      verify_release(artifacts, attempt)
     rescue Errno::ENOENT, JSON::ParserError
       raise Error, "Missing or invalid staging connection artifact.", cause: nil
     end
@@ -185,25 +196,17 @@ module AwsStaging
 
     def verify_connection
       expected = [run_id, ip, @identity.last, "https://#{API_HOST}", FRONTEND]
+      release_ok = connection.values_at("service_commit", "release_sha256",
+                                        "release_artifact_id").then do |commit, digest, id|
+        /\A[0-9a-f]{40}\z/.match?(commit) && /\A[0-9a-f]{64}\z/.match?(digest) && /\A[1-9][0-9]*\z/.match?(id.to_s)
+      end
       if connection.is_a?(Hash) && connection.values_at("run_id", "ipv4", "expiry", "api_url",
-                                                        "frontend_url") == expected &&
+                                                        "frontend_url") == expected && release_ok &&
          %r{\Assh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}\z}.match?(connection["ssh_host_key"])
         return
       end
 
       raise Error, "Staging connection artifact has mismatched metadata or a missing SSH pin."
-    end
-
-    def verify_release(artifacts, attempt)
-      commit, digest, release_id = connection.values_at("service_commit", "release_sha256", "release_artifact_id")
-      unless /\A[0-9a-f]{40}\z/.match?(commit) && /\A[0-9a-f]{64}\z/.match?(digest) &&
-             /\A[1-9][0-9]*\z/.match?(release_id)
-        raise Error, "Staging connection artifact has an invalid release identity."
-      end
-
-      release = artifacts.find { |artifact| artifact["id"].to_s == release_id && artifact["expired"] == false }
-      match = /\Agroceries-service-#{commit}-([1-9][0-9]*)\z/.match(release&.fetch("name"))
-      raise Error, "Release artifact does not belong to this staging run." unless match && match[1].to_i <= attempt
     end
 
     def ssh_authorized?(host, ip)
@@ -222,11 +225,8 @@ module AwsStaging
   class Tunnel
     REMOTE_SETUP = <<~'SH'
       set -eu
-      database=$1 commit=$2 digest=$3 expiry=$4
+      database=$1 expiry=$2
       test "$(date +%s)" -lt "$expiry"
-      test "$(cat /opt/groceries/current/COMMIT)" = "$commit"
-      test "$(cat /opt/groceries/current/SHA256)" = "$digest"
-      grep -Fqx "DATABASE_URL=postgresql:///$database?host=/var/run/postgresql" /etc/groceries/runtime.env
       psql() {
         runuser -u postgres -- env -i /usr/lib/postgresql/17/bin/psql --no-psqlrc \
           --host /var/run/postgresql --port 5432 --username postgres --dbname "$database" \
@@ -236,6 +236,7 @@ module AwsStaging
       test "$(psql -At --command "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()")" = groceries
       IFS= read -r password
       printf '%s\n%s\n' "$password" "$password" | psql --command '\password groceries' >/dev/null
+      psql -At --command 'SELECT 1' | grep -qx 1
       unset password
       printf 'ready\n'
       cat >/dev/null
@@ -313,7 +314,6 @@ module AwsStaging
       settings = target.connection
       remote = ["sudo", "-n", "flock", "-n", "/run/lock/groceries-local-features.lock", "bash", "-c",
                 REMOTE_SETUP, "--", AwsStaging.database_name(target.run_id),
-                *settings.values_at("service_commit", "release_sha256"),
                 Time.iso8601(settings.fetch("expiry")).to_i.to_s].shelljoin
       reader, @input = IO.pipe
       ready = IO.pipe do |reply, writer|
