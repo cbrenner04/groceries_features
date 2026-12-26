@@ -37,7 +37,7 @@ module AwsStaging
   def self.json(*args, input: "")
     JSON.parse(command(*args, input:))
   rescue JSON::ParserError
-    raise Error, "Invalid staging response from #{args.first}."
+    raise Error, "Invalid staging response from #{args.first}.", cause: nil
   end
 
   def self.github(path = nil, *options, input: "")
@@ -169,7 +169,7 @@ module AwsStaging
       verify_connection
       verify_release(artifacts, attempt)
     rescue Errno::ENOENT, JSON::ParserError
-      raise Error, "Missing or invalid staging connection artifact."
+      raise Error, "Missing or invalid staging connection artifact.", cause: nil
     end
 
     def verify_attempt(run, attempt)
@@ -348,7 +348,7 @@ module AwsStaging
 
       new(JSON.parse(File.read(path)))
     rescue Errno::ENOENT, JSON::ParserError
-      raise Error, "AWS staging requires a valid session from the active parallel parent."
+      raise Error, "AWS staging requires a valid session from the active parallel parent.", cause: nil
     end
 
     def initialize(settings)
