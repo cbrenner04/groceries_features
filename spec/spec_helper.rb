@@ -83,10 +83,24 @@ def chrome_options
   options
 end
 
+module ChromeResetCompatibility
+  def reset!
+    super
+  rescue Selenium::WebDriver::Error::InvalidArgumentError => e
+    raise unless e.message.lines.first&.strip == "invalid argument: * is not a valid URL"
+
+    # Chrome 158+ rejects Capybara 3.40's wildcard storage origin.
+    # A new browser session clears state for every origin.
+    quit
+  end
+end
+
 # Capybara configuration options
 # set `HEADLESS=true` to run headless Chrome
 Capybara.register_driver :selenium do |app|
-  Capybara::Selenium::Driver.new(app, browser: :chrome, options: chrome_options)
+  driver = Capybara::Selenium::Driver.new(app, browser: :chrome, options: chrome_options)
+  driver.singleton_class.prepend(ChromeResetCompatibility)
+  driver
 end
 Capybara.default_driver = :selenium
 Capybara.javascript_driver = :selenium
