@@ -92,6 +92,8 @@ module ChromeResetCompatibility
     # Chrome 158+ rejects Capybara 3.40's wildcard storage origin.
     # A new browser session clears state for every origin.
     quit
+    # The cached HTTP client still points to the old ChromeDriver port.
+    options.delete(:http_client)
   end
 end
 
