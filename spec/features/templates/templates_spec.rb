@@ -141,6 +141,8 @@ RSpec.describe "Templates", type: :feature do
       templates_page.field_label_input(0).set("primary field")
       templates_page.submit.click
 
+      wait_for { templates_page.template_names.include?("brand new template") }
+
       # Navigate to lists page
       home_page.load
       home_page.open_create_list_form.click
