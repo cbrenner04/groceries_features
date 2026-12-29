@@ -600,4 +600,75 @@ RSpec.shared_examples "a list item" do |edit_attribute, template_name, item_clas
       end
     end
   end
+
+  context "with shared transfer destinations" do
+    def shared_list(owner, template, permissions: "write")
+      shared = Models::List.new(template_name: template, owner_id: owner.id)
+      Models::UsersList.new(user_id: owner.id, list_id: shared.id)
+      Models::UsersList.new(user_id: user.id, list_id: shared.id, permissions:)
+      shared
+    end
+
+    def field_values(item_id, configuration)
+      DB[:list_item_fields]
+        .join(:list_item_field_configurations, id: :list_item_field_configuration_id)
+        .where(list_item_id: item_id, list_item_configuration_id: configuration.id)
+        .where(Sequel[:list_item_fields][:archived_at] => nil)
+        .to_hash(:label, :data)
+    end
+
+    def expect_editable_transfer(destination, expected_fields, attribute)
+      ids = not_completed_item_ids(destination.id)
+      expect(ids.size).to eq(1)
+      id = ids.first
+      expect(field_values(id, destination.list_item_configuration)).to eq(expected_fields)
+
+      list_page.load(id: destination.id)
+      list_page.edit_item_via_sheet(id)
+      input = edit_list_item_page.public_send(attribute)
+      expect(input.value).to eq(expected_fields.fetch(attribute))
+      input.set("Updated on shared list")
+      edit_list_item_page.submit.click
+      expect(page).to have_text("Item successfully updated")
+
+      list_page.load(id: destination.id)
+      expect(list_page.find_list_item(id)).to have_text("Updated on shared list")
+    end
+
+    %i[copy move].each do |operation|
+      it "can #{operation} an item to another owner's matching template" do
+        owner = Models::User.new
+        destination = shared_list(owner, template_name)
+        read_only = shared_list(owner, template_name, permissions: "read")
+        other_template = template_name == "book list template" ? "grocery list template" : "book list template"
+        incompatible = shared_list(owner, other_template)
+        expect(destination.list_item_configuration.id).not_to eq(list.list_item_configuration.id)
+
+        login user
+        list_page.load(id: list.id)
+        original = @list_items.first
+        expected_fields = field_values(original.id, list.list_item_configuration)
+        list_page.multi_select_buttons.first.click
+        list_page.multi_select_item(original)
+        list_page.public_send("#{operation}_to_list").click
+
+        dropdown = change_other_list_modal.existing_list_dropdown
+        options = dropdown.all(:option).map(&:text)
+        expect(options).to include(destination.name)
+        expect(options).not_to include(read_only.name, incompatible.name)
+        dropdown.select(destination.name)
+        change_other_list_modal.complete.click
+        expect(page).to have_text("Items successfully updated")
+
+        list_page.load(id: list.id)
+        list_page.wait_until_not_completed_items_visible
+        if operation == :copy
+          expect(list_page).to have_list_item(original)
+        else
+          expect(list_page).to have_no_list_item(original)
+        end
+        expect_editable_transfer(destination, expected_fields, edit_attribute)
+      end
+    end
+  end
 end
