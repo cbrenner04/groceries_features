@@ -602,10 +602,10 @@ RSpec.shared_examples "a list item" do |edit_attribute, template_name, item_clas
   end
 
   context "with shared transfer destinations" do
-    def shared_list(owner, template, permissions: "write")
+    def shared_list(owner, template, permissions: "write", has_accepted: true)
       shared = Models::List.new(template_name: template, owner_id: owner.id)
       Models::UsersList.new(user_id: owner.id, list_id: shared.id)
-      Models::UsersList.new(user_id: user.id, list_id: shared.id, permissions:)
+      Models::UsersList.new(user_id: user.id, list_id: shared.id, permissions:, has_accepted:)
       shared
     end
 
@@ -617,7 +617,7 @@ RSpec.shared_examples "a list item" do |edit_attribute, template_name, item_clas
         .to_hash(:label, :data)
     end
 
-    def expect_editable_transfer(destination, expected_fields, attribute)
+    def expect_editable_transfer(destination, expected_fields, attribute, category:)
       ids = not_completed_item_ids(destination.id)
       expect(ids.size).to eq(1)
       id = ids.first
@@ -625,14 +625,19 @@ RSpec.shared_examples "a list item" do |edit_attribute, template_name, item_clas
 
       list_page.load(id: destination.id)
       list_page.edit_item_via_sheet(id)
+      expect(list_page.category_input.value).to eq(category)
       input = edit_list_item_page.public_send(attribute)
       expect(input.value).to eq(expected_fields.fetch(attribute))
-      input.set("Updated on shared list")
+      updated_value = "Updated on shared list"
+      wait_for do
+        input.set(updated_value)
+        input.value == updated_value
+      end
       edit_list_item_page.submit.click
       expect(page).to have_text("Item successfully updated")
 
       list_page.load(id: destination.id)
-      expect(list_page.find_list_item(id)).to have_text("Updated on shared list")
+      expect(list_page.find_list_item(id)).to have_text(updated_value)
     end
 
     %i[copy move].each do |operation|
@@ -640,6 +645,7 @@ RSpec.shared_examples "a list item" do |edit_attribute, template_name, item_clas
         owner = Models::User.new
         destination = shared_list(owner, template_name)
         read_only = shared_list(owner, template_name, permissions: "read")
+        pending = shared_list(owner, template_name, has_accepted: nil)
         other_template = template_name == "book list template" ? "grocery list template" : "book list template"
         incompatible = shared_list(owner, other_template)
         expect(destination.list_item_configuration.id).not_to eq(list.list_item_configuration.id)
@@ -655,7 +661,7 @@ RSpec.shared_examples "a list item" do |edit_attribute, template_name, item_clas
         dropdown = change_other_list_modal.existing_list_dropdown
         options = dropdown.all(:option).map(&:text)
         expect(options).to include(destination.name)
-        expect(options).not_to include(read_only.name, incompatible.name)
+        expect(options).not_to include(read_only.name, pending.name, incompatible.name)
         dropdown.select(destination.name)
         change_other_list_modal.complete.click
         expect(page).to have_text("Items successfully updated")
@@ -667,7 +673,7 @@ RSpec.shared_examples "a list item" do |edit_attribute, template_name, item_clas
         else
           expect(list_page).to have_no_list_item(original)
         end
-        expect_editable_transfer(destination, expected_fields, edit_attribute)
+        expect_editable_transfer(destination, expected_fields, edit_attribute, category: original.category)
       end
     end
   end
